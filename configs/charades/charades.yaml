@@ -1,0 +1,85 @@
+dataset_name: charades_clip
+train_split: [ 'Train' ]
+val_split: [ 'Test' ]
+valid_type: charades
+model_name: "LocPointTransformerSyntheses"
+charades: {
+  train_json_file: /datasets/charades/converted_anno/Charades_v1_train.json,
+  val_json_file: /datasets/charades/converted_anno/Charades_v1_test.json,
+  train_sta_file: /datasets/charades/chatades_sta/charades_sta_train.json,
+  val_sta_file: /datasets/charades/chatades_sta/charades_sta_test.json,
+  tad_weights: /datasets/charades/clip_feat/clip_query/tad_cls_weight_1template_noPrefix_157cls.npz,
+  mr_weights: /datasets/charades/chatades_sta/clip_query_mr,
+  clip_feats_dir: /datasets/charades/sg_clip_feat_4,
+  feat_folder: /datasets/charades/i3d_feats/rgb_flow,
+  sg_dir: /datasets/charades/sg_ob_rel_gnn_with_ts,
+#  file_prefix: ~,
+  file_ext: _rgb_flow.npy,
+  num_classes: 157,
+  input_dim: 3072,  # 2560,3072
+  feat_stride: 4,
+  num_frames: 16,
+  # serve as data augmentation
+  trunc_thresh: 0.5,
+  crop_ratio: [ 0.9, 1.0 ],
+  # crop_ratio: ,
+  max_seq_len: 288,
+
+  default_fps: "",
+  downsample_rate: 1,
+  # if true, force upsampling of the input features into a fixed size
+  # only used for ActivityNet
+  force_upsampling: False,
+}
+dataset: {
+  input_dim: 3072, #3072
+  num_classes: 157,
+  max_seq_len: 288,
+}
+model: {
+  backbone_type: 'convnext_stage',
+  embd_kernel_size: 3,
+  max_buffer_len_factor: 6.0,
+  n_mha_win_size: -1,
+  head_with_ln: True,
+  fpn_type: bifpn_convnext,
+  # useful only when fpn_type==bifpn
+  fpn_layer: 3,
+  n_conv_group: 8,  # tuple(3) or number
+  fpn_kernel_size: 7,
+  convnext_depths: [ 1, 1, 1, 1, 1 ],
+  ###
+  task: tad,
+  cls_head_type: dot,
+  cls_head_fn: scale,
+  reg_head_type: one_head_multi,
+}
+opt: {
+  learning_rate: 0.0001,  # bs2: 1e-4
+  epochs: 100,
+  weight_decay: 0.05,
+  warmup_epochs: 15,  # default: 5
+  early_stop_epochs: 35,
+}
+loader: {
+  batch_size: 4,
+}
+train_cfg: {
+  init_loss_norm: 100,
+  clip_grad_l2norm: 1.0,
+  cls_prior_prob: 0.01,
+  center_sample: radius,
+  center_sample_radius: 1.5,
+  loss_weight: 1.0, # on reg_loss, use -1 to enable auto balancing
+  tad_loss_weight: 3.0,
+  mr_loss_weight: 1.0,
+}
+test_cfg: {
+  voting_thresh: 0.7,
+  pre_nms_topk: 2000,
+  max_seg_num: 200,
+  min_score: 0.001,
+
+  multiclass_nms: True,
+}
+output_folder: ./ckpt/
