@@ -25,76 +25,108 @@ from .dcrnn import DCRNN
 def highlight(message):
     print("#" * 10, " ", message, " ", "#" * 10)
 
-class SceneGraphTransformer(nn.Module):
-    def __init__(self, dim, num_heads, num_layers=4, feat_dim=512, dropout=0.1):
-        super(SceneGraphTransformer, self).__init__()
-        
-        # Layer Normalization
-        self.layer_norm = nn.LayerNorm(dim)
-        
-        # Transformer Encoder
-        encoder_layers = nn.TransformerEncoderLayer(d_model=dim, nhead=num_heads, dropout=dropout,batch_first=True)
-        self.transformer = nn.TransformerEncoder(encoder_layers, num_layers=num_layers)
+class TBSGAttention(nn.Module):
+    """
 
-        # Final linear layer for feature projection
-        self.fc = nn.Linear(dim, feat_dim)
-        self.dropout = nn.Dropout(dropout)
+    Attention_{O->R} = softmax( H_o H_r^T / sqrt(d_k) + M + T ) H_r
 
-    def self_attention(self, obj_rel_feat):
-        batch_size, num_sgs, obj_num_plus_rel_num, dim = obj_rel_feat.size()
-        obj_rel_feat = obj_rel_feat.view(batch_size * num_sgs, obj_num_plus_rel_num, dim)
-        attn_out = self.transformer(obj_rel_feat)  # Shape: [batch_size * num_sgs, obj_num + rel_num, dim]
-        attn_out = attn_out.view(batch_size, num_sgs, obj_num_plus_rel_num, dim)
-        return attn_out
+    where:
+        H_o = X_o W_o                          
+        H_r = X_r W_r                           
+        M_ij = 0        if A_or[i,j] = 1        
+             = -inf     otherwise
+        T_ij = exp(lambda * T_ij)
+    """
 
-    def forward(self, obj_feat, rel_feat,adj_martix = None):
-        batch_size, num_sgs, obj_num, dim = obj_feat.size()
-        rel_num = rel_feat.size(2)
-        obj_rel_feat = torch.cat([obj_feat, rel_feat], dim=2)  # Shape: [batch_size, num_sgs, obj_num + rel_num, dim]
+    def __init__(self, d_model_o, d_model_r, num_heads=8):
+        """
+        Args:
+            d_model_o : feature dim of object nodes (X_o)
+            d_model_r : feature dim of relation nodes (X_r)
+            num_heads : number of attention heads
+        """
+        super().__init__()
+        assert d_model_o % num_heads == 0, \
+            f"d_model_o ({d_model_o}) must be divisible by num_heads ({num_heads})"
 
-        # Step 1: Apply Layer Normalization before inputting to the transformer
-        obj_rel_feat = self.layer_norm(obj_rel_feat)  # Normalize the features
-        
-        # Step 2: Compute self-attention
-        attn_out = self.self_attention(obj_rel_feat)  # Shape: [batch_size, num_sgs, obj_num + rel_num, dim]
+        self.d_model   = d_model_o
+        self.num_heads = num_heads
+        self.d_k       = d_model_o // num_heads
 
-        # Pooling (mean over objects and relations)
-        sg_feat = attn_out.mean(dim=2)  # Shape: [batch_size, num_sgs, dim]
+        # W_o — projects object features
+        self.W_o = nn.Linear(d_model_o, d_model_o)
 
-        # Final feature projection with dropout
-        sg_feat = self.dropout(sg_feat)
-        sg_feat = self.fc(sg_feat)  # Shape: [batch_size, num_sgs, feat_dim]
+        # project X_r to d_model_o if dimensions differ, then apply W_r
+        self.rel_proj = nn.Linear(d_model_r, d_model_o) \
+            if d_model_r != d_model_o else nn.Identity()
 
-        return sg_feat
+        #  W_r — projects relation features
+        self.W_r = nn.Linear(d_model_o, d_model_o)
 
-# class SceneGraphTransformer(nn.Module):
-#     def __init__(self, input_dim, hidden_dim, num_heads, num_layers):
-#         super().__init__()
-        
-#         # Multi-head attention layer
-#         self.attention = nn.MultiheadAttention(
-#             embed_dim=input_dim, 
-#             num_heads=num_heads
-#         )
-        
-#         # Transformer encoder layer
-#         self.transformer_encoder = nn.TransformerEncoder(
-#             nn.TransformerEncoderLayer(
-#                 d_model=input_dim, 
-#                 nhead=num_heads,
-#                 batch_first=True
-#             ),
-#             num_layers=num_layers
-#         )
-    
-#     def forward(self, x):
-#         # x shape: (batch_size, seq_len, input_dim)
-#         x = x.transpose(0, 1)  # (seq_len, batch_size, input_dim)
-        
-#         # Apply transformer encoder
-#         output = self.transformer_encoder(x)
-        
-#         return output.transpose(0, 1)
+        # output projection
+        self.out_proj = nn.Linear(d_model_o, d_model_o)
+
+        # learnable lambda — small init to prevent T_ij explosion
+        self.lambda_param = nn.Parameter(torch.ones(1) * 0.1)
+
+        # layer norm for stability
+        self.norm = nn.LayerNorm(d_model_o)
+
+    def forward(self, X_o, X_r, A_or, T_spans):
+        """
+        Args:
+            X_o     : [G, objn,       d_model_o]  object node features
+            X_r     : [G, reln_nodes, d_model_r]  relation node features
+            A_or    : [G, objn,       reln_nodes]  adjacency (1=connected)
+            T_spans : [G, objn,       reln_nodes]  temporal span T_ij
+
+        Returns:
+            output  : [G, objn, d_model_o]
+        """
+        H_o = self.W_o(X_o)                     # [G, objn,       d_model_o]
+        H_r = self.W_r(self.rel_proj(X_r))       # [G, reln_nodes, d_model_o]
+
+        # --- scaled dot-product attention logits -------------------------
+        scale       = self.d_k ** 0.5
+        attn_logits = torch.bmm(H_o, H_r.transpose(1, 2)) / scale
+        # attn_logits: [G, objn, reln_nodes]
+
+
+        M = torch.where(
+            A_or.bool(),
+            torch.zeros_like(A_or),
+            torch.full_like(A_or, float('-inf'))
+        )
+
+        # --- duration-aware term T_ij = exp(lambda * T_ij) ---------------
+        T_MAX = 30.0
+        T = torch.exp(self.lambda_param * T_spans/T_MAX)
+        # suppress T on invalid edges so they don't affect softmax
+        T = T * A_or
+
+        attn_logits = attn_logits + M + T
+
+        # guard: if an object node has NO valid edges at all,
+        # the entire row is -inf -> softmax produces NaN.
+        # replace those rows with 0 before softmax (output will be zero)
+        all_inf_rows = torch.isinf(attn_logits).all(dim=-1, keepdim=True)
+        attn_logits  = torch.where(
+            all_inf_rows,
+            torch.zeros_like(attn_logits),
+            attn_logits
+        )
+
+        attn_weights = torch.softmax(attn_logits, dim=-1)
+        # attn_weights: [G, objn, reln_nodes]
+
+        # --- weighted sum over relation nodes ----------------------------
+        output = torch.bmm(attn_weights, H_r)    # [G, objn, d_model_o]
+
+        # --- output projection + residual + norm -------------------------
+        output = self.out_proj(output)
+        output = self.norm(output + X_o)          # residual connection
+
+        return output
 
 class PtTransformerClsHead(nn.Module):
     """
@@ -417,7 +449,11 @@ class PtTransformerSyntheses(nn.Module):
         # gt_assign_type
         self.assign_type = "class-wise"  # for class-wise regression if not none, else for unique regression
         # self.SceneGraphTransformer = SceneGraphTransformer(num_heads=8,num_layers=4,input_dim=512,hidden_dim=1024)
-        self.SceneGraphTransformer = SceneGraphTransformer(512,num_layers=4,num_heads=8)
+        self.tbsg_attention = TBSGAttention(
+            d_model_o = 512,
+            d_model_r = 512,
+            num_heads = 8
+        )
         self.sgweight = nn.Parameter(torch.tensor(1.0))
         
         self.norm = nn.LayerNorm(input_dim)
@@ -946,104 +982,114 @@ class PtTransformerSyntheses(nn.Module):
                 save_mid_file=False):
         '''1. batch the video list into feats (B, C, T) and masks (B, 1, T)'''
         feats_list = [video[list(video.keys())[0]] for video in video_list]
-        batched_inputs, batched_masks,obj_inputs,rel_ma,rel_ma_wg = self.preprocessing(feats_list)
-        (bsz,_,objn,sgn) = obj_inputs.shape
-        obj_inputs = obj_inputs.permute(0, 3, 2, 1).reshape(-1, obj_inputs.shape[2], obj_inputs.shape[1])
-        # Prepare rel_ma and adjust edge indices
+        batched_inputs, batched_masks,obj_inputs,rel_inputs,rel_ma,rel_ma_wg = self.preprocessing(feats_list)
+        bsz, d_o, objn, sgn     = obj_inputs.shape
+        _,   d_r, reln_nodes, _ = rel_inputs.shape
+        num_graphs = bsz * sgn
+
+        # ---------- reshape (与原始代码一致) --------------------------------
+        # X_o: [G, objn, d_o]
+        X_o = obj_inputs.permute(0, 3, 2, 1).reshape(
+            num_graphs, objn, d_o)
+
+        # X_r: [G, reln_nodes, d_r]
+        X_r = rel_inputs.permute(0, 3, 2, 1).reshape(
+            num_graphs, reln_nodes, d_r)
+
+        # rel_ma:    [bsz, 2, reln, sgn] -> [G, 2, reln]
+        rel_ma_flat  = rel_ma.permute(0, 3, 1, 2).reshape(
+            num_graphs, 2, -1)
+
+        # ✅ rel_ma_wg: [bsz, reln, sgn] -> [G, reln]  (每条边一个权重)
+        rel_ma_wg_flat = rel_ma_wg.permute(0, 3, 1, 2).reshape(
+            num_graphs, -1)
+
+        num_edges   = rel_ma_flat.shape[2]
+        obj_idx_all = rel_ma_flat[:, 0, :].long()   # [G, num_edges]
+        rel_idx_all = rel_ma_flat[:, 1, :].long()   # [G, num_edges]
+
+        # valid edges
+        valid = (
+            (obj_idx_all >= 0) & (obj_idx_all < objn) &
+            (rel_idx_all >= 0) & (rel_idx_all < reln_nodes)
+        )
+
+        g_idx = torch.arange(num_graphs, device=self.device)\
+                    .unsqueeze(1).expand_as(obj_idx_all)
+
+        # ---------- A_or: [G, objn, reln_nodes] -----------------------------
+        A_or = torch.zeros(num_graphs, objn, reln_nodes,
+                        device=self.device, dtype=torch.float)
+        A_or[g_idx[valid], obj_idx_all[valid], rel_idx_all[valid]] = 1.0
+
+        # ---------- T_spans: [G, objn, reln_nodes] --------------------------
+        edge_lin_idx = torch.arange(num_edges, device=self.device)\
+                            .unsqueeze(0).expand_as(valid)
+        T_spans = torch.zeros(num_graphs, objn, reln_nodes,
+                            device=self.device, dtype=torch.float)
+        T_spans[g_idx[valid], obj_idx_all[valid], rel_idx_all[valid]] = \
+            rel_ma_wg_flat[g_idx[valid], edge_lin_idx[valid]]
+        num_graphs = bsz * sgn                    
+        num_nodes_per_graph = objn
+        
+        # ---------- TBSG Attention  ---------------------------------
+        transformer_output = self.tbsg_attention(
+            X_o, X_r, A_or, T_spans)    # [G, objn, d_o]
+        feat_dim = transformer_output.size(-1)   # 512
+        x_node = transformer_output.reshape(num_graphs * num_nodes_per_graph, feat_dim)
         
         # From [batchsize, 2, reln, sgn] to [bsz * sgn, 2, reln]
-        rel_ma = rel_ma.permute(0, 3, 1, 2).reshape(-1, 2, rel_ma.shape[2])
-        rel_ma_wg = rel_ma_wg.permute(0, 3, 1, 2).reshape(-1, rel_ma.shape[2])  # Shape becomes [bsz * sgn, objn]
+        rel_ma_flat = rel_ma.permute(0, 3, 1, 2).reshape(num_graphs, 2, -1)  # [B*T, 2, num_edges]
+        rel_ma_wg_flat = rel_ma_wg.permute(0, 3, 1, 2).reshape(num_graphs, -1)  # [B*T, num_edges]
 
-        # rel_ma = rel_ma.reshape(-1, 2)  # Flatten to [total_edges, 2]
-        # # Adjust node indices for edge_index to correctly reference the flattened node feature indices
-        # num_edges_per_graph = rel_ma.shape[0] // (bsz * sgn)
-        # offsets = torch.arange(0, bsz * sgn * objn, step=objn).to(rel_ma.device)
-        # offsets = offsets.repeat_interleave(num_edges_per_graph).reshape(-1, 1)
-        # rel_ma += offsets
+        edge_indices = []
+        edge_weights = []
         cumulative_nodes = 0
-        adjusted_edge_indices = []
-        for i in range(rel_ma.shape[0]):  # Iterate through each graph's edges
-            edges = rel_ma[i] + cumulative_nodes
-            adjusted_edge_indices.append(edges)
-            cumulative_nodes += obj_inputs.shape[1]  # Increment by the number of nodes per graph
-        edge_index = torch.cat(adjusted_edge_indices, dim=1).view(2, -1).to(torch.long)
+
+        for g in range(num_graphs):
+            edges = rel_ma_flat[g] + cumulative_nodes
+            edge_indices.append(edges)
+
+            edge_weights.append(rel_ma_wg_flat[g])
+
+            cumulative_nodes += num_nodes_per_graph 
+
+        edge_index = torch.cat(edge_indices, dim=1).to(torch.long)      # [2, total_edges]
+        edge_weight = torch.cat(edge_weights, dim=0).to(torch.float)    # [total_edges]
+
         
-        # Flatten edge weights to match the total_edges, 1
-        edge_weight = rel_ma_wg.flatten().to(torch.float)  # Ensure dtype is float for weights
-
-        # Create a batch vector for pooling
-        # Assuming each graph has the same number of nodes, calculate the total nodes and use it to create a batch array
-        num_graphs = obj_inputs.size(0)
-        batch = torch.arange(num_graphs).repeat_interleave(obj_inputs.shape[1])
-
-        # Setup PyTorch Geometric data object
-        # data = Data(x=obj_inputs.reshape(-1, obj_inputs.shape[2]), edge_index=edge_index, batch=batch).to(self.device)
-        # Setup PyTorch Geometric data object with edge weights
-        # edge_index[edge_index == -1] = 0
         valid_edge_mask = (edge_index >= 0).all(dim=0)
         edge_index = edge_index[:, valid_edge_mask]
-        if edge_weight is not None:
-            edge_weight = edge_weight[valid_edge_mask]
+        edge_weight = edge_weight[valid_edge_mask]
 
-        data = Data(x=obj_inputs.reshape(-1, obj_inputs.shape[2]), edge_index=edge_index, edge_attr=edge_weight, batch=batch).to(self.device)
 
-        # Pass data through the GCN
-        x = self.conv1(data.x, data.edge_index.long(),data.edge_attr)
+        batch = torch.arange(num_graphs, device=self.device).repeat_interleave(num_nodes_per_graph)
+
+
+        data = Data(
+            x=x_node.to(self.device),          # [B*T*objn, 512]
+            edge_index=edge_index.to(self.device),
+            edge_attr=edge_weight.to(self.device),
+            batch=batch.to(self.device)
+        )
+
+        x = self.conv1(data.x, data.edge_index.long(), data.edge_attr)  # [B*T*objn, hidden_dim]
         x = torch.relu(x)
-        x = torch.relu(self.conv2(x, data.edge_index.long()))
-        x = x.to(self.device)
-        data = data.to(self.device)
-        x = global_mean_pool(x, data.batch)  # Global mean pooling
-        x = x.view(batched_inputs.shape[0],obj_inputs.shape[2],-1)
-        
-        # Forward pass through the model
-        # output, _ = self.recurrent(data.x, data.edge_index, data.edge_attr)
+        x = self.conv2(x, data.edge_index.long(), data.edge_attr)
+        x = torch.relu(x)
 
-        #         return h
-        
-        
-        
-        # from torch_geometric_temporal.nn.recurrent import DCRNN
-        # class STGNN(torch.nn.Module):
-        #     def __init__(self):
-        #         super(STGNN, self).__init__()
-        #         self.recurrent = DCRNN(10, 32, 1)
+        x = global_mean_pool(x, data.batch)     # [B*T, hidden_dim]
 
-        #     def forward(self, x, edge_index, edge_weight):
-        #         h, _ = self.recurrent(x, edge_index, edge_weight)
-        #         return h
-
+        x = x.view(bsz, sgn, -1)
 
         weight = self.sgweight
-        batched_inputs = torch.cat([batched_inputs,x*weight],dim=1)
-        
-        # padding = torch.zeros(x.shape[0],2048,x.shape[2], dtype=x.dtype, device=x.device)
-        # extended_x = torch.cat([padding, x], dim=1)
-        # weight = self.sgweight
-        # batched_inputs = batched_inputs +extended_x*weight
-        
-        #sg embed
-        #[Bsz,objn,d,sgn]->[bsz,sgn,objn,d]
-        # Z_u,Z_v = self.compute_high_order_relation(obj_inputs.permute(0,3,2,1),rel_inputs.permute(0,3,2,1),rel_ma.permute(0,3,1,2),K=1)
-        # rel_ma = rel_ma.permute(0,3,1,2)
-        # row_sums = rel_ma.sum(dim=3, keepdim=True)##行归一化
-        # row_sums = torch.clamp(row_sums, min=1e-6)
-        # normalized_adj_matrix = rel_ma / row_sums
-        # sg_feat = self.SceneGraphTransformer(Z_u, Z_v, normalized_adj_matrix) #[bsz,sgn,512]
-        
-        # padding = torch.zeros(sg_feat.shape[0],sg_feat.shape[1],2048, dtype=sg_feat.dtype, device=sg_feat.device)
-        # extended_x = torch.cat([padding, sg_feat], dim=2)
-        # weight = self.attention(batched_inputs.permute(0,2,1))
-        # batched_inputs = batched_inputs + self.sgweight*extended_x.permute(0,2,1)
-        
-        
-        # batched_inputs = batched_inputs + (weight*extended_x).permute(0,2,1)
+        x = x.view(bsz, sgn, -1)          # [B, 288, hidden_dim]
+        x = x.permute(0, 2, 1)        # [B, hidden_dim, 288]
 
-        # batched_inputs = batched_inputs[:,2048:,:]
-        # batched_inputs = torch.cat([batched_inputs,sg_feat.permute(0,2,1)],dim=1)
-        # weight = self.sgweight
-        # batched_inputs = batched_inputs +sg_feat.permute(0,2,1)*weight
+        # scale
+        x = x * weight
+
+        batched_inputs = torch.cat([batched_inputs,x],dim=1)
         '''2. backbone'''
         feats, masks = self.backbone(batched_inputs, batched_masks)
         
@@ -1184,7 +1230,7 @@ class PtTransformerSyntheses(nn.Module):
         """
         feats = [x['feats'] for x in video_list]
         sg_obj_feats = [torch.from_numpy(x['obj_feats']) if isinstance(x['obj_feats'], np.ndarray) else x['obj_feats'] for x in video_list]
-        # sg_rel_feats = [torch.from_numpy(x['rel_feats']) if isinstance(x['rel_feats'], np.ndarray) else x['rel_feats'] for x in video_list]
+        sg_rel_feats = [torch.from_numpy(x['rel_feats']) if isinstance(x['rel_feats'], np.ndarray) else x['rel_feats'] for x in video_list]
         sg_rel_matrix = [torch.from_numpy(x['rel_matrix']) if isinstance(x['rel_matrix'], np.ndarray) else x['rel_matrix'] for x in video_list]
         sg_rel_matrix_weight = [torch.from_numpy(x['rel_matrices_weight']) if isinstance(x['rel_matrices_weight'], np.ndarray) else x['rel_matrices_weight'] for x in video_list]
         
@@ -1202,12 +1248,12 @@ class PtTransformerSyntheses(nn.Module):
                 pad_feat[..., :feat.shape[-1]].copy_(feat)
                 
             obj_shape = [len(feats),sg_obj_feats[0].shape[0],sg_obj_feats[0].shape[1],max_len]
-            # rel_shape = [len(feats),sg_rel_feats[0].shape[0],sg_rel_feats[0].shape[1],max_len]
+            rel_shape = [len(feats),sg_rel_feats[0].shape[0],sg_rel_feats[0].shape[1],max_len]
             rel_ma_shape = [len(feats),sg_rel_matrix[0].shape[0],sg_rel_matrix[0].shape[1],max_len]
             rel_ma_wg_shape = [len(feats),sg_rel_matrix_weight[0].shape[0],sg_rel_matrix_weight[0].shape[1],max_len]
             
             obj_inputs = sg_obj_feats[0].new_full(obj_shape,padding_val)
-            # rel_inputs = sg_rel_feats[0].new_full(rel_shape,padding_val)
+            rel_inputs = sg_rel_feats[0].new_full(rel_shape,padding_val)
             rel_ma = sg_rel_matrix[0].new_full(rel_ma_shape,padding_val)
             rel_ma_wg = sg_rel_matrix_weight[0].new_full(rel_ma_wg_shape,padding_val)
             
@@ -1234,8 +1280,8 @@ class PtTransformerSyntheses(nn.Module):
                 feats[0], padding_size, value=padding_val).unsqueeze(0)
             obj_inputs = F.pad(
                 sg_obj_feats[0], padding_size, value=padding_val).unsqueeze(0)
-            # rel_inputs = F.pad(
-            #     sg_rel_feats[0], padding_size, value=padding_val).unsqueeze(0)
+            rel_inputs = F.pad(
+                sg_rel_feats[0], padding_size, value=padding_val).unsqueeze(0)
             rel_ma = F.pad(
                 sg_rel_matrix[0], padding_size, value=padding_val).unsqueeze(0)
             rel_ma_wg = F.pad(
@@ -1247,13 +1293,13 @@ class PtTransformerSyntheses(nn.Module):
         # push to device
         batched_inputs = batched_inputs.to(self.device)
         obj_inputs = obj_inputs.to(self.device)
-        # rel_inputs = rel_inputs.to(self.device)
+        rel_inputs = rel_inputs.to(self.device)
         rel_ma =rel_ma.to(self.device)
         rel_ma_wg =rel_ma_wg.to(self.device)
         
         batched_masks = batched_masks.unsqueeze(1).to(self.device)
 
-        return batched_inputs, batched_masks,obj_inputs,rel_ma,rel_ma_wg
+        return batched_inputs, batched_masks,obj_inputs,rel_inputs,rel_ma,rel_ma_wg
 
     @torch.no_grad()
     def label_points(self, points, gt_segments, gt_labels,
